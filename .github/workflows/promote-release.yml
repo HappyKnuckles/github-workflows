@@ -1,0 +1,228 @@
+name: Promote release
+
+# Releases what is on a source branch (e.g. `test`) by moving the target branch (e.g. `master`)
+# to it, tagging it vX.Y.Z and publishing a GitHub release with notes grouped by commit type.
+#
+# - The target branch is moved, not merged: it ends up on the very same commit as the source, so
+#   both keep one history and the next release only contains what is new. That is a fast-forward,
+#   or, when the target has commits the source lacks (a squash- or rebase-merged release, a
+#   hotfix), a reset, but only if everything the target changed since the last release tag is
+#   already on the source. Anything else stops the release: bring it into the source branch first.
+# - The version follows the commit subjects since the last vX.Y.Z tag on the source branch:
+#   `type!:` → major, `feat` → minor, anything else → patch. The `bump` input overrides it.
+# - Every check run and status on the source commit must have passed.
+#
+# Pushing to a protected target needs `push-key`: a deploy key with write access that the
+# target's ruleset lets bypass its rules.
+
+on:
+  workflow_call:
+    inputs:
+      source-branch:
+        description: Branch whose head is released.
+        type: string
+        default: test
+      target-branch:
+        description: Branch moved to the released commit (what production deploys from).
+        type: string
+        default: master
+      bump:
+        description: "`auto` (from the commit types), `patch`, `minor` or `major`."
+        type: string
+        default: auto
+      initial-version:
+        description: Version of the first release, when the source branch has no vX.Y.Z tag yet.
+        type: string
+        default: 1.0.0
+      dry-run:
+        description: Work out the version and notes and check everything, but push and publish nothing.
+        type: boolean
+        default: false
+    secrets:
+      push-key:
+        description: SSH deploy key with write access, allowed to bypass the target branch's rules.
+        required: true
+    outputs:
+      version:
+        description: The released tag (vX.Y.Z), empty when there was nothing to release.
+        value: ${{ jobs.release.outputs.version }}
+
+permissions:
+  contents: write
+  checks: read
+  statuses: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.tag }}
+
+    env:
+      SOURCE: ${{ inputs.source-branch }}
+      TARGET: ${{ inputs.target-branch }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source-branch }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.push-key }}
+
+      - name: Source and target
+        id: refs
+        run: |
+          git fetch --tags --force origin "$SOURCE" "$TARGET"
+          SHA=$(git rev-parse "origin/$SOURCE")
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          LAST=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$SHA" 2>/dev/null || true)
+          echo "last=$LAST" >> "$GITHUB_OUTPUT"
+          echo "Releasing $SOURCE at $SHA; last release: ${LAST:-none}"
+          if [ -n "$LAST" ] && [ "$(git rev-parse "$LAST^{commit}")" = "$SHA" ]; then
+            echo "::notice::Nothing new on $SOURCE since $LAST."
+            echo "nothing=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checks on the source commit passed
+        if: steps.refs.outputs.nothing != 'true'
+        env:
+          SHA: ${{ steps.refs.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # This run's own jobs are check runs on the same commit when it was started from the source branch
+          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs" \
+            --jq ".check_runs[] | select(.details_url | contains(\"/runs/$RUN_ID/\") | not) | \"\(.status) \(.conclusion // \"-\") \(.name)\"")
+          statuses=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/status" --jq '.statuses[] | "\(.state) \(.context)"')
+          printf '%s\n' "$runs" "$statuses" | sed '/^$/d'
+          bad=$(printf '%s\n' "$runs" | awk '$1 != "completed" || ($2 != "success" && $2 != "skipped" && $2 != "neutral")' | sed '/^$/d')
+          bad+=$(printf '\n%s\n' "$statuses" | awk 'NF && $1 != "success"')
+          if [ -n "$(printf '%s' "$bad" | tr -d '[:space:]')" ]; then
+            echo "::error::Not every check on $SOURCE ($SHA) has passed:"
+            printf '%s\n' "$bad" | sed '/^$/d'
+            exit 1
+          fi
+
+      - name: The target can move to the source
+        if: steps.refs.outputs.nothing != 'true'
+        id: move
+        env:
+          SHA: ${{ steps.refs.outputs.sha }}
+          LAST: ${{ steps.refs.outputs.last }}
+        run: |
+          OLD=$(git rev-parse "origin/$TARGET")
+          echo "old=$OLD" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$OLD" "$SHA"; then
+            echo "mode=fast-forward" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The target has commits the source lacks (a squash- or rebase-merged release, a hotfix).
+          # Whatever the target changed beyond the last release must already be on the source;
+          # then moving the target to the source loses nothing.
+          if [ -z "$LAST" ]; then
+            echo "::error::$TARGET has commits that aren't on $SOURCE, and there is no earlier release tag to compare it with. Bring $TARGET's commits into $SOURCE, or tag what $TARGET last released."
+            exit 1
+          fi
+          git checkout -q --detach "$SHA"
+          git diff --binary "$LAST" "$OLD" > target-only.patch
+          if [ -s target-only.patch ] && ! git apply --check --reverse target-only.patch 2>/dev/null; then
+            echo "::error::$TARGET has changes since $LAST that $SOURCE doesn't have. Bring them into $SOURCE first:"
+            git diff --stat "$LAST" "$OLD"
+            exit 1
+          fi
+          rm target-only.patch
+          echo "::notice::$TARGET has commits that aren't on $SOURCE, but everything it changed since $LAST is; $TARGET is reset to $SOURCE."
+          echo "mode=reset" >> "$GITHUB_OUTPUT"
+
+      - name: Version and notes
+        if: steps.refs.outputs.nothing != 'true'
+        id: version
+        env:
+          SHA: ${{ steps.refs.outputs.sha }}
+          LAST: ${{ steps.refs.outputs.last }}
+          BUMP: ${{ inputs.bump }}
+          INITIAL: ${{ inputs.initial-version }}
+        run: |
+          range="$SHA"
+          [ -n "$LAST" ] && range="$LAST..$SHA"
+          git log --no-merges --format='%s' "$range" > subjects.txt
+          python3 - <<'PY'
+          import os, re
+
+          last, bump, initial = os.environ["LAST"], os.environ["BUMP"], os.environ["INITIAL"]
+          subjects = [s.strip() for s in open("subjects.txt") if s.strip()]
+          pattern = re.compile(r"^(?P<type>[a-z]+)(?:\((?P<area>[^)]*)\))?(?P<breaking>!)?:\s*(?P<text>.+)$", re.I)
+          groups = {"Features": [], "Fixes": [], "Chores": [], "Other": []}
+          major = minor = False
+          for subject in subjects:
+              m = pattern.match(subject)
+              kind = m["type"].lower() if m else ""
+              if m and m["breaking"]:
+                  major = True
+              if kind == "feat":
+                  minor = True
+              text = m["text"] if m else subject
+              if m and m["area"]:
+                  text = f"**{m['area']}**: {text}"
+              group = {"feat": "Features", "bug": "Fixes", "fix": "Fixes", "chore": "Chores"}.get(kind)
+              if not group:
+                  group = "Chores" if subject.startswith("Bump ") else "Other"
+              groups[group].append(text)
+
+          if last:
+              x, y, z = (int(p) for p in last.lstrip("v").split("."))
+              level = bump if bump != "auto" else "major" if major else "minor" if minor else "patch"
+              x, y, z = (x + 1, 0, 0) if level == "major" else (x, y + 1, 0) if level == "minor" else (x, y, z + 1)
+              version = f"{x}.{y}.{z}"
+          else:
+              version = initial.lstrip("v")
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              raise SystemExit(f"Not a version: {version}")
+
+          with open("notes.md", "w") as notes:
+              for title, items in groups.items():
+                  if items:
+                      notes.write(f"### {title}\n" + "".join(f"- {item}\n" for item in items) + "\n")
+              if last:
+                  notes.write(f"**Changes since {last}**: {len(subjects)} commits\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"tag=v{version}\n")
+          PY
+          tag=$(grep '^tag=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag already exists."
+            exit 1
+          fi
+          {
+            echo "## $tag"
+            cat notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Move the target
+        if: steps.refs.outputs.nothing != 'true' && !inputs.dry-run
+        env:
+          SHA: ${{ steps.refs.outputs.sha }}
+          OLD: ${{ steps.move.outputs.old }}
+          MODE: ${{ steps.move.outputs.mode }}
+        run: |
+          if [ "$MODE" = reset ]; then
+            git push --force-with-lease="refs/heads/$TARGET:$OLD" origin "$SHA:refs/heads/$TARGET"
+          else
+            git push origin "$SHA:refs/heads/$TARGET"
+          fi
+          echo "$TARGET: $OLD → $SHA ($MODE)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the release
+        if: steps.refs.outputs.nothing != 'true' && !inputs.dry-run
+        env:
+          SHA: ${{ steps.refs.outputs.sha }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh release create "$TAG" --target "$SHA" --title "$TAG" --notes-file notes.md
+
+      - name: Dry run
+        if: steps.refs.outputs.nothing != 'true' && inputs.dry-run
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          MODE: ${{ steps.move.outputs.mode }}
+        run: echo "::notice::Dry run, nothing pushed. Would release $TAG and move $TARGET by $MODE."

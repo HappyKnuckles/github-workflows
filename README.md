@@ -8,6 +8,7 @@ Reusable GitHub Actions workflows for my projects.
 | [node-run.yml](.github/workflows/node-run.yml) | npm install → one command (e2e, generated-code checks, …), artifact upload on failure |
 | [node-coverage.yml](.github/workflows/node-coverage.yml) | tests with coverage, markdown summary, sticky PR comment |
 | [claude-issue-triage.yml](.github/workflows/claude-issue-triage.yml) | Claude labels new issues and posts a scoping comment |
+| [promote-release.yml](.github/workflows/promote-release.yml) | moves the production branch to the release branch, tags vX.Y.Z, publishes notes |
 
 ## Versioning
 
@@ -127,6 +128,62 @@ Inputs: `issue-number` (required), `project-description` (required), `domain-voc
 `timeout-minutes` (`10`). Secret: `claude-code-oauth-token`.
 
 The repo needs the `trigger-label` and `running-label` labels to exist.
+
+### promote-release
+
+```yaml
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+      dry-run:
+        description: Only show what would be released
+        type: boolean
+        default: false
+
+concurrency: release
+
+jobs:
+  release:
+    permissions:
+      contents: write
+      checks: read
+      statuses: read
+    uses: HappyKnuckles/github-workflows/.github/workflows/promote-release.yml@v1
+    with:
+      source-branch: test
+      target-branch: master
+      bump: ${{ inputs.bump }}
+      dry-run: ${{ inputs.dry-run }}
+    secrets:
+      push-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+```
+
+The target branch is moved to the source commit, never merged into, so both branches keep one history.
+It fast-forwards; when the target has commits the source lacks (an old squash-merged release, a hotfix),
+it is reset instead, but only if everything the target changed since the last `vX.Y.Z` tag is already on
+the source. Otherwise the run stops and names the files to bring over. Every check run and status on the
+source commit must have passed.
+
+The version comes from the commit subjects since the last tag (`type!:` → major, `feat` → minor, else
+patch), and the notes group them into Features (`feat`), Fixes (`bug`/`fix`), Chores (`chore`, Dependabot
+`Bump …`) and Other. Without any tag, the first release is `initial-version` (`1.0.0`).
+
+Inputs: `source-branch` (`test`), `target-branch` (`master`), `bump` (`auto`), `initial-version` (`1.0.0`),
+`dry-run` (`false`). Secret: `push-key`. Output: `version`.
+
+Setup in the calling repo:
+
+1. `ssh-keygen -t ed25519 -N "" -f release_key`, add `release_key.pub` under *Settings → Deploy keys*
+   with write access, and `release_key` as the Actions secret `RELEASE_DEPLOY_KEY`.
+2. Protect the target branch with a ruleset (not classic branch protection) and add *Deploy keys* to its
+   bypass list, so the key can push without a pull request.
 
 ## Access
 
