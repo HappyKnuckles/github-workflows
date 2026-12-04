@@ -1,7 +1,8 @@
 name: Promote release
 
 # Releases what is on a source branch (e.g. `test`) by moving the target branch (e.g. `master`)
-# to it, tagging it vX.Y.Z and publishing a GitHub release with notes grouped by commit type.
+# to it and drafting a GitHub release vX.Y.Z with notes grouped by commit type. Edit the draft's
+# notes and publish it on GitHub: that creates the tag. Until then no other release can start.
 #
 # - The target branch is moved, not merged: it ends up on the very same commit as the source, so
 #   both keep one history and the next release only contains what is new. That is a fast-forward,
@@ -30,6 +31,14 @@ on:
         description: "`auto` (from the commit types), `patch`, `minor` or `major`."
         type: string
         default: auto
+      sections:
+        description: Note sections the release starts with, comma-separated, from Features, Fixes, Chores, Other. The rest are listed in the run summary only.
+        type: string
+        default: Features, Fixes
+      draft:
+        description: Leave the release as a draft to edit and publish by hand (the tag is created on publishing). False publishes it at once.
+        type: boolean
+        default: true
       initial-version:
         description: Version of the first release, when the source branch has no vX.Y.Z tag yet.
         type: string
@@ -74,6 +83,11 @@ jobs:
       - name: Source and target
         id: refs
         run: |
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft) | .name // .tag_name')
+          if [ -n "$drafts" ]; then
+            echo "::error::Publish or delete the draft release first: $(echo $drafts). Its tag is what the next version counts from."
+            exit 1
+          fi
           git fetch --tags --force origin "$SOURCE" "$TARGET"
           SHA=$(git rev-parse "origin/$SOURCE")
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
@@ -143,6 +157,7 @@ jobs:
           LAST: ${{ steps.refs.outputs.last }}
           BUMP: ${{ inputs.bump }}
           INITIAL: ${{ inputs.initial-version }}
+          SECTIONS: ${{ inputs.sections }}
         run: |
           range="$SHA"
           [ -n "$LAST" ] && range="$LAST..$SHA"
@@ -180,12 +195,21 @@ jobs:
           if not re.fullmatch(r"\d+\.\d+\.\d+", version):
               raise SystemExit(f"Not a version: {version}")
 
-          with open("notes.md", "w") as notes:
+          wanted = {part.strip().lower() for part in os.environ["SECTIONS"].split(",") if part.strip()}
+          unknown = wanted - {title.lower() for title in groups}
+          if unknown:
+              raise SystemExit(f"Unknown sections: {', '.join(sorted(unknown))}")
+
+          def section(title, items):
+              return f"### {title}\n" + "".join(f"- {item}\n" for item in items) + "\n"
+
+          with open("notes.md", "w") as notes, open("left-out.md", "w") as left_out:
               for title, items in groups.items():
                   if items:
-                      notes.write(f"### {title}\n" + "".join(f"- {item}\n" for item in items) + "\n")
+                      (notes if title.lower() in wanted else left_out).write(section(title, items))
               if last:
-                  notes.write(f"**Changes since {last}**: {len(subjects)} commits\n")
+                  compare = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/compare/{last}...v{version}"
+                  notes.write(f"**Full changelog**: {compare} ({len(subjects)} commits)\n")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"tag=v{version}\n")
           PY
@@ -197,6 +221,13 @@ jobs:
           {
             echo "## $tag"
             cat notes.md
+            if [ -s left-out.md ]; then
+              echo
+              echo "<details><summary>Not in the notes</summary>"
+              echo
+              cat left-out.md
+              echo "</details>"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Move the target
@@ -213,16 +244,26 @@ jobs:
           fi
           echo "$TARGET: $OLD → $SHA ($MODE)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish the release
+      - name: Create the release
         if: steps.refs.outputs.nothing != 'true' && !inputs.dry-run
         env:
           SHA: ${{ steps.refs.outputs.sha }}
           TAG: ${{ steps.version.outputs.tag }}
-        run: gh release create "$TAG" --target "$SHA" --title "$TAG" --notes-file notes.md
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          flags=()
+          [ "$DRAFT" = true ] && flags+=(--draft)
+          url=$(gh release create "$TAG" --target "$SHA" --title "$TAG" --notes-file notes.md "${flags[@]}")
+          if [ "$DRAFT" = true ]; then
+            echo "::notice::Draft $TAG is ready: edit its notes and publish it, which creates the tag. $url"
+            echo "Draft: $url — edit the notes and publish it." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Released: $url" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Dry run
         if: steps.refs.outputs.nothing != 'true' && inputs.dry-run
         env:
           TAG: ${{ steps.version.outputs.tag }}
           MODE: ${{ steps.move.outputs.mode }}
-        run: echo "::notice::Dry run, nothing pushed. Would release $TAG and move $TARGET by $MODE."
+        run: echo "::notice::Dry run, nothing pushed. Would move $TARGET by $MODE and create release $TAG; the notes are in the run summary."

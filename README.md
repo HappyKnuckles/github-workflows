@@ -8,7 +8,7 @@ Reusable GitHub Actions workflows for my projects.
 | [node-run.yml](.github/workflows/node-run.yml) | npm install → one command (e2e, generated-code checks, …), artifact upload on failure |
 | [node-coverage.yml](.github/workflows/node-coverage.yml) | tests with coverage, markdown summary, sticky PR comment |
 | [claude-issue-triage.yml](.github/workflows/claude-issue-triage.yml) | Claude labels new issues and posts a scoping comment |
-| [promote-release.yml](.github/workflows/promote-release.yml) | moves the production branch to the release branch, tags vX.Y.Z, publishes notes |
+| [promote-release.yml](.github/workflows/promote-release.yml) | moves the production branch to the release branch and drafts release vX.Y.Z with notes |
 
 ## Versioning
 
@@ -173,10 +173,16 @@ source commit must have passed.
 
 The version comes from the commit subjects since the last tag (`type!:` → major, `feat` → minor, else
 patch), and the notes group them into Features (`feat`), Fixes (`bug`/`fix`), Chores (`chore`, Dependabot
-`Bump …`) and Other. Without any tag, the first release is `initial-version` (`1.0.0`).
+`Bump …`) and Other. Only the `sections` (`Features, Fixes`) go into the release; the rest are listed in
+the run summary to copy back if wanted. Without any tag, the first release is `initial-version` (`1.0.0`).
 
-Inputs: `source-branch` (`test`), `target-branch` (`master`), `bump` (`auto`), `initial-version` (`1.0.0`),
-`dry-run` (`false`). Secret: `push-key`. Output: `version`.
+The release is created as a **draft**: edit its notes on GitHub and publish it, which creates the tag.
+While a draft exists the workflow refuses to run, since the next version counts from that tag. With
+`draft: false` the release is published at once.
+
+Inputs: `source-branch` (`test`), `target-branch` (`master`), `bump` (`auto`), `sections`
+(`Features, Fixes`), `draft` (`true`), `initial-version` (`1.0.0`), `dry-run` (`false`). Secret:
+`push-key`. Output: `version`.
 
 Setup in the calling repo:
 
