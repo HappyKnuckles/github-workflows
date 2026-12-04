@@ -83,9 +83,9 @@ jobs:
       - name: Source and target
         id: refs
         run: |
-          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft) | .name // .tag_name')
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft) | .name // .tag_name' | paste -sd, -)
           if [ -n "$drafts" ]; then
-            echo "::error::Publish or delete the draft release first: $(echo $drafts). Its tag is what the next version counts from."
+            echo "::error::Publish or delete the draft release first: $drafts. Its tag is what the next version counts from."
             exit 1
           fi
           git fetch --tags --force origin "$SOURCE" "$TARGET"
