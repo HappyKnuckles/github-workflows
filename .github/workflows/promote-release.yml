@@ -1,8 +1,16 @@
 name: Promote release
 
-# Releases what is on a source branch (e.g. `test`) by moving the target branch (e.g. `master`)
-# to it and drafting a GitHub release vX.Y.Z with notes grouped by commit type. Edit the draft's
-# notes and publish it on GitHub: that creates the tag. Until then no other release can start.
+# Releases what is on a source branch (e.g. `test`) in two steps, from one caller workflow that
+# runs on `workflow_dispatch` and on `release: published`:
+#
+# 1. Started by hand, it drafts GitHub release vX.Y.Z for the source branch's head, with notes
+#    grouped by commit type. Nothing is deployed yet; until the draft is published or deleted, no
+#    other release can start.
+# 2. Publishing the draft on GitHub creates the tag and runs it again, which moves the target
+#    branch (e.g. `master`) to the released commit. So production only changes once the notes are
+#    final, and apps that show the latest release's notes find them.
+#
+# With `draft: false` both happen in one run (the release is published at once).
 #
 # - The target branch is moved, not merged: it ends up on the very same commit as the source, so
 #   both keep one history and the next release only contains what is new. That is a fast-forward,
@@ -36,7 +44,7 @@ on:
         type: string
         default: Features, Fixes
       draft:
-        description: Leave the release as a draft to edit and publish by hand (the tag is created on publishing). False publishes it at once.
+        description: Leave the release as a draft to edit and publish by hand; publishing it moves the target. False moves the target and publishes at once.
         type: boolean
         default: true
       initial-version:
@@ -55,6 +63,9 @@ on:
       version:
         description: The released tag (vX.Y.Z), empty when there was nothing to release.
         value: ${{ jobs.release.outputs.version }}
+      shipped:
+        description: "`true` when this run moved the target branch."
+        value: ${{ jobs.release.outputs.shipped }}
 
 permissions:
   contents: write
@@ -66,23 +77,46 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      version: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.tag || steps.refs.outputs.tag }}
+      shipped: ${{ steps.ship.outcome == 'success' }}
 
     env:
       SOURCE: ${{ inputs.source-branch }}
       TARGET: ${{ inputs.target-branch }}
       GH_TOKEN: ${{ github.token }}
+      # Started by publishing a release: ship it. Otherwise: draft the next one.
+      SHIPPING: ${{ github.event_name == 'release' }}
 
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.source-branch }}
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.source-branch }}
           fetch-depth: 0
           ssh-key: ${{ secrets.push-key }}
 
       - name: Source and target
         id: refs
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
+          if [ "$SHIPPING" = true ]; then
+            if [ "$PRERELEASE" = true ]; then
+              echo "::notice::$TAG is a prerelease; $TARGET stays where it is."
+              echo "nothing=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git fetch --tags --force origin "$TARGET"
+            SHA=$(git rev-parse "$TAG^{commit}")
+            LAST=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$SHA^" 2>/dev/null || true)
+            { echo "sha=$SHA"; echo "last=$LAST"; echo "tag=$TAG"; } >> "$GITHUB_OUTPUT"
+            echo "Shipping $TAG ($SHA) to $TARGET; previous release: ${LAST:-none}"
+            if [ "$(git rev-parse "origin/$TARGET")" = "$SHA" ]; then
+              echo "::notice::$TARGET is already at $TAG."
+              echo "nothing=true" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
           drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft) | .name // .tag_name' | paste -sd, -)
           if [ -n "$drafts" ]; then
             echo "::error::Publish or delete the draft release first: $drafts. Its tag is what the next version counts from."
@@ -150,7 +184,7 @@ jobs:
           echo "mode=reset" >> "$GITHUB_OUTPUT"
 
       - name: Version and notes
-        if: steps.refs.outputs.nothing != 'true'
+        if: steps.refs.outputs.nothing != 'true' && github.event_name != 'release'
         id: version
         env:
           SHA: ${{ steps.refs.outputs.sha }}
@@ -231,7 +265,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Move the target
-        if: steps.refs.outputs.nothing != 'true' && !inputs.dry-run
+        id: ship
+        if: steps.refs.outputs.nothing != 'true' && (github.event_name == 'release' || (!inputs.draft && !inputs.dry-run))
         env:
           SHA: ${{ steps.refs.outputs.sha }}
           OLD: ${{ steps.move.outputs.old }}
@@ -245,7 +280,7 @@ jobs:
           echo "$TARGET: $OLD → $SHA ($MODE)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create the release
-        if: steps.refs.outputs.nothing != 'true' && !inputs.dry-run
+        if: steps.refs.outputs.nothing != 'true' && github.event_name != 'release' && !inputs.dry-run
         env:
           SHA: ${{ steps.refs.outputs.sha }}
           TAG: ${{ steps.version.outputs.tag }}
@@ -255,15 +290,15 @@ jobs:
           [ "$DRAFT" = true ] && flags+=(--draft)
           url=$(gh release create "$TAG" --target "$SHA" --title "$TAG" --notes-file notes.md "${flags[@]}")
           if [ "$DRAFT" = true ]; then
-            echo "::notice::Draft $TAG is ready: edit its notes and publish it, which creates the tag. $url"
-            echo "Draft: $url — edit the notes and publish it." >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::Draft $TAG is ready: edit its notes and publish it, which creates the tag and moves $TARGET. $url"
+            echo "Draft: $url — edit the notes and publish it to ship it to $TARGET." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Released: $url" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Dry run
-        if: steps.refs.outputs.nothing != 'true' && inputs.dry-run
+        if: steps.refs.outputs.nothing != 'true' && github.event_name != 'release' && inputs.dry-run
         env:
           TAG: ${{ steps.version.outputs.tag }}
           MODE: ${{ steps.move.outputs.mode }}
-        run: echo "::notice::Dry run, nothing pushed. Would move $TARGET by $MODE and create release $TAG; the notes are in the run summary."
+        run: echo "::notice::Dry run, nothing created. Would create release $TAG; $TARGET would move by $MODE once it is published. The notes are in the run summary."
