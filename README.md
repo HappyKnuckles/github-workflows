@@ -8,7 +8,7 @@ Reusable GitHub Actions workflows for my projects.
 | [node-run.yml](.github/workflows/node-run.yml) | npm install → one command (e2e, generated-code checks, …), artifact upload on failure |
 | [node-coverage.yml](.github/workflows/node-coverage.yml) | tests with coverage, markdown summary, sticky PR comment |
 | [claude-issue-triage.yml](.github/workflows/claude-issue-triage.yml) | Claude labels new issues and posts a scoping comment |
-| [promote-release.yml](.github/workflows/promote-release.yml) | moves the production branch to the release branch and drafts release vX.Y.Z with notes |
+| [promote-release.yml](.github/workflows/promote-release.yml) | drafts release vX.Y.Z with notes from the release branch; publishing it moves the production branch |
 
 ## Versioning
 
@@ -146,6 +146,9 @@ on:
         description: Only show what would be released
         type: boolean
         default: false
+  # Publishing the draft ships it.
+  release:
+    types: [published]
 
 concurrency: release
 
@@ -159,8 +162,8 @@ jobs:
     with:
       source-branch: test
       target-branch: master
-      bump: ${{ inputs.bump }}
-      dry-run: ${{ inputs.dry-run }}
+      bump: ${{ inputs.bump || 'auto' }}
+      dry-run: ${{ inputs.dry-run == true }}
     secrets:
       push-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 ```
@@ -176,13 +179,17 @@ patch), and the notes group them into Features (`feat`), Fixes (`bug`/`fix`), Ch
 `Bump …`) and Other. Only the `sections` (`Features, Fixes`) go into the release; the rest are listed in
 the run summary to copy back if wanted. Without any tag, the first release is `initial-version` (`1.0.0`).
 
-The release is created as a **draft**: edit its notes on GitHub and publish it, which creates the tag.
-While a draft exists the workflow refuses to run, since the next version counts from that tag. With
-`draft: false` the release is published at once.
+Running it by hand creates the release as a **draft** for the source commit and deploys nothing. Edit
+its notes on GitHub and publish it: that creates the tag, and the `release: published` run moves the
+target branch to it. So production changes only once the notes are final. While a draft exists the
+workflow refuses to run, since the next version counts from that tag. With `draft: false` the target
+moves and the release is published in the same run. (A release published by the workflow's own token
+starts no further run, so the two never overlap.)
 
 Inputs: `source-branch` (`test`), `target-branch` (`master`), `bump` (`auto`), `sections`
 (`Features, Fixes`), `draft` (`true`), `initial-version` (`1.0.0`), `dry-run` (`false`). Secret:
-`push-key`. Output: `version`.
+`push-key`. Outputs: `version`, `shipped`. On `release: published` the inputs other than the branches
+are not used; the caller's `workflow_dispatch` inputs are empty then, hence the fallbacks above.
 
 Setup in the calling repo:
 
