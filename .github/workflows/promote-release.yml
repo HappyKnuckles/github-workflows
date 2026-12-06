@@ -47,6 +47,10 @@ on:
         description: Leave the release as a draft to edit and publish by hand; publishing it moves the target. False moves the target and publishes at once.
         type: boolean
         default: true
+      ignore-checks:
+        description: Comma-separated names of check runs that don't block a release, such as Dependabot's own update jobs.
+        type: string
+        default: Dependabot
       initial-version:
         description: Version of the first release, when the source branch has no vX.Y.Z tag yet.
         type: string
@@ -57,8 +61,8 @@ on:
         default: false
     secrets:
       push-key:
-        description: SSH deploy key with write access, allowed to bypass the target branch's rules.
-        required: true
+        description: SSH deploy key with write access, allowed to bypass the target branch's rules. Only needed when the target branch moves.
+        required: false
     outputs:
       version:
         description: The released tag (vX.Y.Z), empty when there was nothing to release.
@@ -71,6 +75,7 @@ permissions:
   contents: write
   checks: read
   statuses: read
+  actions: read
 
 jobs:
   release:
@@ -138,10 +143,23 @@ jobs:
         env:
           SHA: ${{ steps.refs.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          IGNORED_CHECKS: ${{ inputs.ignore-checks }}
         run: |
-          # This run's own jobs are check runs on the same commit when it was started from the source branch
-          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs" \
-            --jq ".check_runs[] | select(.details_url | contains(\"/runs/$RUN_ID/\") | not) | \"\(.status) \(.conclusion // \"-\") \(.name)\"")
+          # Runs of the calling workflow are checks on the same commit too: this one, and earlier
+          # releases or dry runs of it. They say nothing about the code, so they don't count.
+          path=${WORKFLOW_REF#"$GITHUB_REPOSITORY"/}
+          path=${path%%@*}
+          own=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
+            --jq ".workflow_runs[] | select(.path == \"$path\") | .id" 2>/dev/null) ||
+            echo "::warning::Can't list this workflow's earlier runs (needs actions: read); only this run is left out."
+          own=$(printf '%s\n%s\n' "$own" "$RUN_ID" | jq -R 'select(length > 0)' | jq -s .)
+          ignore=$(printf '%s' "$IGNORED_CHECKS" | jq -R 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100" --jq '.check_runs[]' |
+            jq -r --argjson own "$own" --argjson ignore "$ignore" '
+              select((.details_url // "") as $url | $own | any(. as $id | $url | contains("/runs/" + $id + "/")) | not)
+              | select(.name as $name | $ignore | index($name) | not)
+              | "\(.status) \(.conclusion // "-") \(.name)"')
           statuses=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/status" --jq '.statuses[] | "\(.state) \(.context)"')
           printf '%s\n' "$runs" "$statuses" | sed '/^$/d'
           bad=$(printf '%s\n' "$runs" | awk '$1 != "completed" || ($2 != "success" && $2 != "skipped" && $2 != "neutral")' | sed '/^$/d')

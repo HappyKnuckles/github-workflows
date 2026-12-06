@@ -9,6 +9,7 @@ Reusable GitHub Actions workflows for my projects.
 | [node-coverage.yml](.github/workflows/node-coverage.yml) | tests with coverage, markdown summary, sticky PR comment |
 | [claude-issue-triage.yml](.github/workflows/claude-issue-triage.yml) | Claude labels new issues and posts a scoping comment |
 | [promote-release.yml](.github/workflows/promote-release.yml) | drafts release vX.Y.Z with notes from the release branch; publishing it moves the production branch |
+| [draft-release.yml](.github/workflows/draft-release.yml) | this repo's own releases: drafts the next vX.Y.Z of `main` (not reusable) |
 
 ## Versioning
 
@@ -25,9 +26,9 @@ then moves the major tag `vX` to that release, so every caller on `@vX` picks it
 - Major (`v2.0.0`): renamed or removed inputs, changed defaults, anything a caller must adapt to. Callers move to `@v2` by hand.
 - Prereleases (`v1.4.0-rc.1`) don't move the major tag; test them by pinning the exact tag.
 
-```bash
-gh release create v1.1.0 --generate-notes
-```
+To make one, run **Actions → Draft release** ([draft-release.yml](.github/workflows/draft-release.yml)): it
+drafts the next `vX.Y.Z` of `main` with notes from the commit subjects (`feat` → minor, else patch, or pick
+the bump). Edit the notes and publish the draft.
 
 ## Usage
 
@@ -158,6 +159,7 @@ jobs:
       contents: write
       checks: read
       statuses: read
+      actions: read
     uses: HappyKnuckles/github-workflows/.github/workflows/promote-release.yml@v1
     with:
       source-branch: test
@@ -172,7 +174,9 @@ The target branch is moved to the source commit, never merged into, so both bran
 It fast-forwards; when the target has commits the source lacks (an old squash-merged release, a hotfix),
 it is reset instead, but only if everything the target changed since the last `vX.Y.Z` tag is already on
 the source. Otherwise the run stops and names the files to bring over. Every check run and status on the
-source commit must have passed.
+source commit must have passed, except runs of the calling workflow itself (earlier releases and dry runs,
+read with `actions: read`) and the names in `ignore-checks` (`Dependabot`, whose update jobs fail for
+reasons that have nothing to do with the code).
 
 The version comes from the commit subjects since the last tag (`type!:` → major, `feat` → minor, else
 patch), and the notes group them into Features (`feat`), Fixes (`bug`/`fix`), Chores (`chore`, Dependabot
@@ -187,8 +191,8 @@ moves and the release is published in the same run. (A release published by the 
 starts no further run, so the two never overlap.)
 
 Inputs: `source-branch` (`test`), `target-branch` (`master`), `bump` (`auto`), `sections`
-(`Features, Fixes`), `draft` (`true`), `initial-version` (`1.0.0`), `dry-run` (`false`). Secret:
-`push-key`. Outputs: `version`, `shipped`. On `release: published` the inputs other than the branches
+(`Features, Fixes`), `draft` (`true`), `ignore-checks` (`Dependabot`), `initial-version` (`1.0.0`),
+`dry-run` (`false`). Secret: `push-key`, needed only when the target branch moves. Outputs: `version`, `shipped`. On `release: published` the inputs other than the branches
 are not used; the caller's `workflow_dispatch` inputs are empty then, hence the fallbacks above.
 
 Setup in the calling repo:
